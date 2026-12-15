@@ -165,7 +165,8 @@ jobs:
                   cmd[cmd.index('tty')]='file='+str(out/(log+'-serial.txt'))
                   host='192.168.249.2'
               else:
-                  cmd=['qemu-system-x86_64','-accel','kvm','-cpu','host','-smp','1','-m','252M','-nodefaults','-display','none','-serial','stdio','-no-reboot','-kernel','uk','-initrd','fs.cpio','-netdev','tap,id=n0,ifname=tap250,script=no,downscript=no','-device','virtio-net-pci,netdev=n0,mac=12:34:56:78:90:ac','-append','netdev.ip=192.168.250.2/30:192.168.250.1 -- '+' '.join(app)]
+                  boot='vfs.fstab=[ initrd0:/:extract::: ] netdev.ip=192.168.250.2/30:192.168.250.1 -- '
+                  cmd=['qemu-system-x86_64','-accel','kvm','-cpu','host','-smp','1','-m','252M','-nodefaults','-display','none','-serial','stdio','-no-reboot','-kernel','uk','-initrd','uk.cpio','-netdev','tap,id=n0,ifname=tap250,script=no,downscript=no','-device','virtio-net-pci,netdev=n0,mac=12:34:56:78:90:ac','-append',boot+' '.join(app)]
                   host='192.168.250.2'
               return sp.Popen(cmd,stdout=(out/(log+'.log')).open('w'),stderr=sp.STDOUT),host
           def stop(name,p,log):
@@ -272,6 +273,8 @@ jobs:
                       return
                   while True:
                       if p and p.poll() is not None:raise RuntimeError('VMM exited')
+                      if name=='unikraft' and b'Could not execve' in (out/(tag+'.log')).read_bytes():
+                          raise RuntimeError('Unikraft could not execute server. See '+tag+'.log')
                       try:fetch(host,1);break
                       except (OSError,http.client.HTTPException):
                           if now()-begin>40:raise
@@ -368,6 +371,21 @@ jobs:
           SH
           chmod +x root/init
           (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) > fs.cpio
+          # Unikraft has its own embedded fallback. Supply an explicit external application archive.
+          for prog in server iperf3; do
+            test -x "root/$prog"
+            readelf -l "root/$prog" >> results/elf.txt
+            interp=$(readelf -l "root/$prog" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+            test -n "$interp"
+            test -x "root$interp"
+            sudo chroot root "$interp" --list "/$prog" >> results/dependencies.txt
+          done
+          (cd root && find . -mindepth 1 ! -name init ! -name busybox -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0 --reproducible) > uk.cpio
+          cpio -itv < uk.cpio > results/uk-files.txt
+          cpio -it < uk.cpio > uk-paths.txt
+          grep -Ex '(\./)?server' uk-paths.txt
+          grep -Ex '(\./)?iperf3' uk-paths.txt
+          sha256sum uk.cpio fs.cpio >> results/host.txt
           tar -C root -cf - . | docker import - practice:local
           for i in 249 250; do
             sudo ip tuntap add dev "tap$i" mode tap user "$(id -un)"
