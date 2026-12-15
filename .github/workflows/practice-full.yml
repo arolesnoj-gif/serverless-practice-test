@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Check the setup first. Full takes about 3.5-4 hours."
+        description: "Check the setup first. Full takes about 4.5-5 hours."
         type: choice
         required: true
         default: smoke
@@ -20,7 +20,7 @@ env:
 jobs:
   experiment:
     runs-on: ubuntu-24.04
-    timeout-minutes: 320
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -142,7 +142,7 @@ jobs:
           size=int(os.environ['SIZE'])
           full=os.environ['MODE']=='full'
           duration=300 if full else (30 if size==10485760 else 5)
-          levels=[10,100,500,1000] if full else [10,1000]
+          levels=[10,30,100,500,1000] if full else [10,30,1000]
           names=['docker','cloud','unikraft']
           failed=[]
           def write(file,**row):
@@ -194,7 +194,8 @@ jobs:
               url='http://'+host+':8080/'
               base=['wrk','-t2','-c'+str(c),'--timeout','60s']
               with (out/(prefix+'-warmup.txt')).open('w') as f:
-                  sp.run(base+['-d3s',url],stdout=f,stderr=sp.STDOUT,timeout=45)
+                  sp.run(['wrk','-t2','-c10','-d3s',url],stdout=f,stderr=sp.STDOUT,timeout=45,check=True)
+              time.sleep(2)
               perf=None
               if full and shutil.which('perf'):
                   perf=sp.Popen(['perf','stat','-e','task-clock,context-switches,cycles,instructions','-p',str(proc.pid),'--','sleep',str(duration)],stderr=(out/(prefix+'-perf.txt')).open('w'))
@@ -259,8 +260,8 @@ jobs:
                   with (out/f'trace-{name}-{rep}.csv').open('w',newline='') as f:
                       w=csv.writer(f);w.writerow(['planned_s','actual_s','latency_ms','ok'])
                       w.writerows(j.result() for j in jobs)
-          def trial(name,rep,tcp=False):
-              tag=f'{name}-{rep}'+('-tcp' if tcp else '')
+          def trial(name,rep,tcp=False,stress=None):
+              tag=f'{name}-{rep}'+('-tcp' if tcp else (f'-stress-{stress}' if stress else ''))
               p=None
               print('Starting',tag,flush=True)
               try:
@@ -269,7 +270,7 @@ jobs:
                   if tcp:
                       time.sleep(4)
                       with (out/(tag+'.json')).open('w') as f:
-                          sp.run(['iperf3','-c',host,'-R','-t','30' if full else '3','-J'],stdout=f,timeout=55,check=True)
+                          sp.run(['iperf3','-4','-c',host,'-R','-t','30' if full else '3','-J'],stdout=f,timeout=55,check=True)
                       return
                   while True:
                       if p and p.poll() is not None:raise RuntimeError('VMM exited')
@@ -282,7 +283,8 @@ jobs:
                   ready=now()
                   pid=p.pid if p else int(run('docker','inspect','-f','{{.State.Pid}}','practice'))
                   proc=psutil.Process(pid)
-                  write('cold',environment=name,repeat=rep,first_http_ms=(ready-begin)*1000,initial_rss_mib=sample(proc)[2])
+                  if not stress:
+                      write('cold',environment=name,repeat=rep,first_http_ms=(ready-begin)*1000,initial_rss_mib=sample(proc)[2])
                   if name=='docker':
                       cg=Path('/sys/fs/cgroup')/Path(f'/proc/{pid}/cgroup').read_text().strip().split('::')[-1].lstrip('/')
                       for attr in ['cpu.max','memory.max','cpu.stat','memory.current']:
@@ -290,12 +292,15 @@ jobs:
                   else:
                       with (out/(tag+'-kvm.txt')).open('w') as f:
                           sp.run(['sudo','bash','-c','grep -H . /sys/kernel/debug/kvm/{exits,mmio_exits,io_exits} 2>/dev/null || ls /sys/kernel/debug/kvm/'],stdout=f,stderr=sp.STDOUT)
-                  if size==1024:
+                  if size==1024 and not stress:
                       try:replay(host,name,rep)
                       except Exception:failed.append((tag,'trace'));traceback.print_exc()
-                  for c in levels:
+                  for c in ([stress] if stress else [v for v in levels if v<=64]):
                       try:load(host,proc,c,rep,name)
                       except Exception:failed.append((tag,c));traceback.print_exc()
+                      if name=='unikraft' and b'Unikraft Crash' in (out/(tag+'.log')).read_bytes():
+                          write('crashes',environment=name,repeat=rep,connections=c,log=tag+'.log')
+                          raise RuntimeError('Unikraft crash during '+tag)
                       if not proc.is_running():raise RuntimeError('process exited')
                   if name=='docker':
                       for attr in ['cpu.stat','memory.current','memory.peak']:
@@ -310,12 +315,13 @@ jobs:
           expected=b'{"data":"'+b'x'*(size-11)+b'"}'
           for r in range(3 if full else 1):
               for name in names[r:]+names[:r]:
-                  for tcp in ([False,True] if size==1024 else [False]):
-                      try:trial(name,r+1,tcp)
+                  trials=[(False,None)]+([(True,None)] if size==1024 else [])+[(False,c) for c in levels if c>64]
+                  for tcp,stress in trials:
+                      try:trial(name,r+1,tcp,stress)
                       except Exception:
                           traceback.print_exc()
-                          failed.append((name,r+1,tcp))
-                          print(f'::error::{name} repeat {r+1} tcp={tcp} failed')
+                          failed.append((name,r+1,tcp,stress))
+                          print(f'::error::{name} repeat {r+1} tcp={tcp} stress={stress} failed')
           if failed:sys.exit(str(failed))
           END_FILE
           cat > report.lua <<'END_FILE'
@@ -351,8 +357,29 @@ jobs:
           mkdir -p root/{proc,sys,dev,tmp,etc}
           cp server root/
           cp /bin/busybox root/busybox
-          cp /usr/bin/iperf3 root/iperf3
-          for prog in server /usr/bin/iperf3; do
+          # Same iperf3 server for every guest. Unsupported buffer queries are optional
+          # only if the test did not request an explicit socket window.
+          curl -fsSL --retry 3 https://downloads.es.net/pub/iperf/iperf-3.16.tar.gz -o iperf.tar.gz
+          echo 'cc740c6bbea104398cc3e466befc515a25896ec85e44a662d5f4a767b9cf713e  iperf.tar.gz' | sha256sum -c -
+          tar xzf iperf.tar.gz
+          python3 - <<'PATCH'
+          from pathlib import Path
+          path=Path('iperf-3.16/src/iperf_tcp.c')
+          s=path.read_text()
+          for key,var in [('SO_SNDBUF','sndbuf_actual'),('SO_RCVBUF','rcvbuf_actual')]:
+              old=f'if (getsockopt(s, SOL_SOCKET, {key}, &{var}, &optlen) < 0) {{'
+              assert s.count(old)==2
+              new=old+'\n        if (!test->settings->socket_bufsize && (errno == ENOPROTOOPT || errno == EOPNOTSUPP)) {\n            '+var+' = -1;\n            fprintf(stderr, "Optional '+key+' query unsupported\\n");\n        } else {'
+              pieces=s.split(old)
+              for i in (1,2):
+                  pieces[i]=pieces[i].replace('return -1;', 'return -1;\n        }',1)
+              s=new.join(pieces)
+          path.write_text(s)
+          PATCH
+          (cd iperf-3.16 && ./configure --disable-shared --without-openssl CFLAGS="-O2 -fPIE" LDFLAGS="-pie" && make -C src -j2 iperf3)
+          cp iperf-3.16/src/iperf3 root/iperf3
+          sha256sum root/iperf3 >> results/host.txt
+          for prog in server root/iperf3; do
             ldd "$prog" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | while read -r lib; do
               cp -L --parents "$lib" root/
             done
@@ -442,7 +469,7 @@ jobs:
           out=Path('report')
           out.mkdir(exist_ok=True)
           full=os.environ['MODE']=='full'
-          levels=[10,100,500,1000] if full else [10,1000]
+          levels=[10,30,100,500,1000] if full else [10,30,1000]
           sizes=[1024,102400,1048576,10485760] if full else [1024,10485760]
           names=['docker','cloud','unikraft']
           count=3 if full else 1
@@ -475,6 +502,9 @@ jobs:
           for b in sizes:
               folder=Path('data')/('raw-'+str(b))
               rows=read(folder/'runs.csv')
+              for crash in read(folder/'crashes.csv'):
+                  bad.append([b,crash['environment'],crash['connections'],'crash',crash['log']])
+                  rows=[r for r in rows if (r['environment'],r['repeat'],r['connections'])!=(crash['environment'],crash['repeat'],crash['connections'])]
               cold=read(folder/'cold.csv')
               points={}
               for name in names:
@@ -517,7 +547,8 @@ jobs:
                       if h['p95_ms']>0 and d['rps']>0:
                           reduction=100*(1-u['p95_ms']/h['p95_ms'])
                           loss=100*(1-u['rps']/d['rps'])
-                          save('comparisons',bytes=b,clients=c,p95_reduction_pct=reduction,rps_loss_pct=loss,p95_target_15pct=reduction>=15 if c==1000 else 'NA',rps_target_10pct=loss<=10 if b==1024 else 'NA',errors_present=any(points[n,c][1] for n in names))
+                          flagged=any(points[n,c][1] for n in names)
+                          save('comparisons',bytes=b,clients=c,p95_reduction_pct=reduction,rps_loss_pct=loss,p95_target_15pct=reduction>=15 if c==1000 and not flagged else 'NA',rps_target_10pct=loss<=10 if b==1024 and not flagged else 'NA',errors_present=flagged)
           (out/'missing.json').write_text(json.dumps(bad))
           def charts():
               rows=read(out/'summary.csv')
@@ -542,7 +573,7 @@ jobs:
                           v=lo+step*(hi-lo)/4
                           svg.append(f'<path d="M{x0} {y(v)}h416" stroke="#cbd5e1"/>')
                           text(x0-9,y(v)+4,f'{v:.3g}','text-anchor="end"')
-                      for j,c in enumerate(levels):text(x0+28+120*j,y0+224,c,'text-anchor="middle"')
+                      for j,c in enumerate(levels):text(x0+28+90*j,y0+224,c,'text-anchor="middle"')
                       text(x0+208,y0+246,'Concurrent connections','text-anchor="middle"')
                       for i,name in enumerate(names):
                           col=colors[i]
@@ -550,7 +581,7 @@ jobs:
                           for j,c in enumerate(levels):
                               r=next((r for r in subset if r['environment']==name and int(r['clients'])==c),None)
                               if not r:prev=None;continue
-                              x=x0+28+j*120+(i-1)*8
+                              x=x0+28+j*90+(i-1)*8
                               z=y(r[key]);a=y(r[key+'_lo95']);h=y(r[key+'_hi95'])
                               if prev:svg.append(f'<path d="M{prev} L{x} {z}" stroke="{col}" stroke-width="2"/>')
                               prev=f'{x} {z}'
@@ -569,7 +600,8 @@ jobs:
               'First saturation level: p99 > 3x p99 at 10 and RPS below preceding level. Missing cells are not imputed.\n'
               'CPU (100% = one core) and RSS cover server PID for Docker and VMM PID for guests. Not whole-system cost.\n'
               'Azure 2021: first 12000 records sorted by end minus duration, 3 blocks of 4000 rescaled to 300 s.\n'
-              'Separate 1 KiB replay, new connection per request, up to 100 workers. TCP reverse iperf3 is separate.\n'
+              'Separate 1 KiB replay, new connection per request, up to 100 workers. TCP reverse iperf3 3.16 with optional socket buffer queries.\n'
+              'Clients are offered concurrency. Unikraft CONFIG_LWIP_NUM_TCPCON=64. Above 64 each load is a fresh-instance overload trial for all environments. Warmup uses 10 clients.\n'
               'Trace source and credit in data/raw-1024/attribution.txt. Check missing.json and raw logs.\n')
           print('\nIncomplete measurements:',bad)
           if bad:raise SystemExit(1)
