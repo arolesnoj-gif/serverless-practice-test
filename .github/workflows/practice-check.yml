@@ -1,0 +1,140 @@
+name: Practice KVM check
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: KVM
+        id: kvm
+        run: |
+          set -euo pipefail
+          uname -srmo
+          lscpu | grep -E 'Model name|Hypervisor vendor|Virtualization:|^CPU\(s\):' || true
+          ls -l /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          python3 - <<'PY'
+          import os, fcntl
+          kvm = os.open("/dev/kvm", os.O_RDWR)
+          version = fcntl.ioctl(kvm, 0xAE00, 0)
+          print("KVM API", version)
+          if version != 12:
+              raise SystemExit("Unexpected KVM API")
+          vm = fcntl.ioctl(kvm, 0xAE01, 0)
+          print("KVM_CREATE_VM succeeded")
+          os.close(vm)
+          os.close(kvm)
+          PY
+
+      - name: Docker HTTP
+        id: docker
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker version --format '{{.Server.Version}}'
+          mkdir site
+          python3 -c 'import json; print(json.dumps({"data":"x"*1012},separators=(",",":")))' > site/1k.json
+          test "$(wc -c < site/1k.json)" -eq 1024
+          docker run -d --rm --name practice-http --runtime runc --cpus 1 --memory 252m \
+            -v "$PWD/site:/usr/share/nginx/html:ro" -p 127.0.0.1:18080:80 nginx:stable-alpine
+          trap 'docker stop -t 1 practice-http >/dev/null || true' EXIT
+          curl -fsS --retry 5 --retry-connrefused --max-time 5 \
+            http://127.0.0.1:18080/1k.json -o response.json
+          cmp site/1k.json response.json
+          echo "Docker HTTP OK: 1024 bytes"
+
+      - name: Cloud Hypervisor PVH boot
+        id: cloud
+        if: ${{ !cancelled() && steps.kvm.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 2 --max-time 30 -o ch \
+            https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static
+          echo 'ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59  ch' | sha256sum -c -
+          chmod +x ch
+          ./ch --version
+          # Minimal x86 PVH guest. Print a marker on COM1 and halt.
+          cat > guest.S <<'ASM'
+          .section .note.Xen,"a",@note
+          .balign 4
+          .long 4, 4, 18
+          .asciz "Xen"
+          .long _start
+          .section .text
+          .code32
+          .global _start
+          _start:
+            cld
+            mov $0x3f8, %dx
+            mov $message, %esi
+          next:
+            lodsb
+            test %al, %al
+            jz stop
+            outb %al, %dx
+            jmp next
+          stop:
+            cli
+            hlt
+            jmp stop
+          message: .asciz "PRACTICE_BOOT_OK\n"
+          ASM
+          as --64 -o guest.o guest.S
+          ld -nostdlib -Ttext=0x200000 -o guest.elf guest.o
+          readelf -l guest.elf
+          ./ch --kernel "$PWD/guest.elf" --cpus boot=1 --memory size=256M \
+            --serial "file=$PWD/serial.log" --console off &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..100}; do
+            if grep -qs PRACTICE_BOOT_OK serial.log; then
+              cat serial.log
+              exit 0
+            fi
+            kill -0 "$pid" || break
+            sleep 0.1
+          done
+          echo "::error::No guest boot marker from Cloud Hypervisor"
+          exit 1
+
+      - name: Unikraft Hello World
+        id: unikraft
+        if: ${{ !cancelled() && steps.kvm.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=2 update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          curl -fLsS --retry 2 --max-time 40 -o kraft.tar.gz \
+            https://github.com/unikraft/kraftkit/releases/download/v0.13.1/kraft_0.13.1_linux_amd64.tar.gz
+          echo 'd8c744edbc93c9f1ebe72c939d119e4f557527f60bfa17c9c122aa9257c63b60  kraft.tar.gz' | sha256sum -c -
+          mkdir tools
+          tar -xzf kraft.tar.gz -C tools
+          kraft=$(find tools -type f -name kraft -print -quit)
+          test -n "$kraft"
+          "$kraft" version
+          timeout 90 "$kraft" run --plat qemu --arch x86_64 --rm \
+            unikraft.org/helloworld:latest 2>&1 | tee unikraft.log
+          grep -Ei 'hello[ ,]+world' unikraft.log
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo '## Practice KVM check'
+            echo '| Test | Outcome |'
+            echo '| --- | --- |'
+            echo '| KVM create VM | ${{ steps.kvm.outcome }} |'
+            echo '| Docker HTTP 1 KiB | ${{ steps.docker.outcome }} |'
+            echo '| Cloud Hypervisor PVH | ${{ steps.cloud.outcome }} |'
+            echo '| Unikraft Hello World | ${{ steps.unikraft.outcome }} |'
+            echo 'Compatibility check only. No benchmark measurements.'
+          } >> "$GITHUB_STEP_SUMMARY"
