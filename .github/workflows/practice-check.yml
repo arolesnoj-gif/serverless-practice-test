@@ -15,10 +15,17 @@ jobs:
           set -euo pipefail
           uname -srmo
           lscpu | grep -E 'Model name|Hypervisor vendor|Virtualization:|^CPU\(s\):' || true
+          # Keep access scoped to this runner, including after device events.
+          echo "KERNEL==\"kvm\", OWNER=\"$(id -un)\", MODE=\"0600\"" \
+            | sudo tee /etc/udev/rules.d/99-practice-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=15
+          cat > "$RUNNER_TEMP/check-kvm.sh" <<'BASH'
+          set -euo pipefail
           ls -l /dev/kvm
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          fi
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          getfacl -p /dev/kvm
           python3 - <<'PY'
           import os, fcntl
           kvm = os.open("/dev/kvm", os.O_RDWR)
@@ -31,6 +38,8 @@ jobs:
           os.close(vm)
           os.close(kvm)
           PY
+          BASH
+          bash "$RUNNER_TEMP/check-kvm.sh"
 
       - name: Docker HTTP
         id: docker
@@ -94,6 +103,7 @@ jobs:
           as --64 -o guest.o guest.S
           ld -nostdlib -Ttext-segment=0x200000 -o guest.elf guest.o
           readelf -l guest.elf
+          bash "$RUNNER_TEMP/check-kvm.sh"
           ./ch -v --kernel "$PWD/guest.elf" --cpus boot=1 --memory size=256M \
             --serial "file=$PWD/serial.log" --console off >cloud.log 2>&1 &
           pid=$!
@@ -126,6 +136,7 @@ jobs:
           kraft=$(find tools -type f -name kraft -print -quit)
           test -n "$kraft"
           "$kraft" version
+          bash "$RUNNER_TEMP/check-kvm.sh"
           if ! timeout 90 "$kraft" run --plat qemu --arch x86_64 --rm \
             unikraft.org/helloworld:latest 2>&1 | tee unikraft.log; then
             echo "::error::Unikraft: $(tail -n 6 unikraft.log | tr '\n\r' ' ' | cut -c1-1200)"
