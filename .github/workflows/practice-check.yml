@@ -45,8 +45,12 @@ jobs:
           docker run -d --rm --name practice-http --runtime runc --cpus 1 --memory 252m \
             -v "$PWD/site:/usr/share/nginx/html:ro" -p 127.0.0.1:18080:80 nginx:stable-alpine
           trap 'docker stop -t 1 practice-http >/dev/null || true' EXIT
-          curl -fsS --retry 5 --retry-connrefused --max-time 5 \
-            http://127.0.0.1:18080/1k.json -o response.json
+          if ! curl -fsS --retry 8 --retry-all-errors --retry-delay 1 --max-time 5 \
+            http://127.0.0.1:18080/1k.json -o response.json; then
+            docker logs --tail 12 practice-http
+            echo "::error::Docker HTTP failed after readiness retries"
+            exit 1
+          fi
           cmp site/1k.json response.json
           echo "Docker HTTP OK: 1024 bytes"
 
@@ -88,10 +92,10 @@ jobs:
           message: .asciz "PRACTICE_BOOT_OK\n"
           ASM
           as --64 -o guest.o guest.S
-          ld -nostdlib -Ttext=0x200000 -o guest.elf guest.o
+          ld -nostdlib -Ttext-segment=0x200000 -o guest.elf guest.o
           readelf -l guest.elf
-          ./ch --kernel "$PWD/guest.elf" --cpus boot=1 --memory size=256M \
-            --serial "file=$PWD/serial.log" --console off &
+          ./ch -v --kernel "$PWD/guest.elf" --cpus boot=1 --memory size=256M \
+            --serial "file=$PWD/serial.log" --console off >cloud.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           for attempt in {1..100}; do
@@ -102,7 +106,8 @@ jobs:
             kill -0 "$pid" || break
             sleep 0.1
           done
-          echo "::error::No guest boot marker from Cloud Hypervisor"
+          tail -n 25 cloud.log
+          echo "::error::Cloud Hypervisor: $(tail -n 6 cloud.log | tr '\n\r' ' ' | cut -c1-1200)"
           exit 1
 
       - name: Unikraft Hello World
@@ -112,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=2 update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios iproute2
           curl -fLsS --retry 2 --max-time 40 -o kraft.tar.gz \
             https://github.com/unikraft/kraftkit/releases/download/v0.13.1/kraft_0.13.1_linux_amd64.tar.gz
           echo 'd8c744edbc93c9f1ebe72c939d119e4f557527f60bfa17c9c122aa9257c63b60  kraft.tar.gz' | sha256sum -c -
@@ -121,9 +126,15 @@ jobs:
           kraft=$(find tools -type f -name kraft -print -quit)
           test -n "$kraft"
           "$kraft" version
-          timeout 90 "$kraft" run --plat qemu --arch x86_64 --rm \
-            unikraft.org/helloworld:latest 2>&1 | tee unikraft.log
-          grep -Ei 'hello[ ,]+world' unikraft.log
+          if ! timeout 90 "$kraft" run --plat qemu --arch x86_64 --rm \
+            unikraft.org/helloworld:latest 2>&1 | tee unikraft.log; then
+            echo "::error::Unikraft: $(tail -n 6 unikraft.log | tr '\n\r' ' ' | cut -c1-1200)"
+            exit 1
+          fi
+          grep -Ei 'hello[ ,]+world' unikraft.log || {
+            echo "::error::Unikraft exited without Hello World"
+            exit 1
+          }
 
       - name: Summary
         if: ${{ always() }}
