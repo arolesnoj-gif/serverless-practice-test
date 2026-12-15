@@ -1,0 +1,570 @@
+name: Practice JSON experiment
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Check the setup first. Full takes about 3.5-4 hours."
+        type: choice
+        required: true
+        default: smoke
+        options: [smoke, full]
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: practice-json
+  cancel-in-progress: false
+env:
+  MODE: ${{ inputs.mode }}
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 320
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        bytes: ${{ fromJSON(inputs.mode == 'full' && '[1024,102400,1048576,10485760]' || '[1024,10485760]') }}
+    env:
+      SIZE: ${{ matrix.bytes }}
+    steps:
+      - name: KVM
+        id: kvm
+        run: |
+          set -euo pipefail
+          uname -srmo
+          lscpu | grep -E 'Model name|Hypervisor vendor|Virtualization:|^CPU\(s\):' || true
+          # Keep access scoped to this runner, including after device events.
+          echo "KERNEL==\"kvm\", OWNER=\"$(id -un)\", MODE=\"0600\"" \
+            | sudo tee /etc/udev/rules.d/99-practice-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=15
+          cat > "$RUNNER_TEMP/check-kvm.sh" <<'BASH'
+          set -euo pipefail
+          ls -l /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          getfacl -p /dev/kvm
+          python3 - <<'PY'
+          import os, fcntl
+          kvm = os.open("/dev/kvm", os.O_RDWR)
+          version = fcntl.ioctl(kvm, 0xAE00, 0)
+          print("KVM API", version)
+          if version != 12:
+              raise SystemExit("Unexpected KVM API")
+          vm = fcntl.ioctl(kvm, 0xAE01, 0)
+          print("KVM_CREATE_VM succeeded")
+          os.close(vm)
+          os.close(kvm)
+          PY
+          BASH
+          bash "$RUNNER_TEMP/check-kvm.sh"
+
+      - name: Build server and prepare guests
+        timeout-minutes: 15
+        run: |
+          cat > server.c <<'END_FILE'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <errno.h>
+          #include <poll.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <netinet/tcp.h>
+          #include <fcntl.h>
+          #define N 1100
+          static struct pollfd f[N+1];
+          static char hdr[N+1][1024], reply[10485760+256];
+          static int pos[N+1];
+          static void nonblock(int fd) {
+            if(fcntl(fd,F_SETFL,O_NONBLOCK)<0){perror("fcntl");exit(2);}
+          }
+          int main(int argc,char **argv){
+            int bytes=argc>1?atoi(argv[1]):1024;
+            if(bytes<12||bytes>10485760)return 2;
+            int h=snprintf(reply,256,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n",bytes);
+            memcpy(reply+h,"{\"data\":\"",9);
+            memset(reply+h+9,'x',bytes-11);
+            memcpy(reply+h+bytes-2,"\"}",2);
+            int total=h+bytes,one=1,s=socket(AF_INET,SOCK_STREAM,0);
+            struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(8080),.sin_addr={.s_addr=htonl(INADDR_ANY)}};
+            setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+            if(bind(s,(void*)&a,sizeof a)||listen(s,1024)){perror("bind/listen");return 1;}
+            nonblock(s);
+            f[0]=(struct pollfd){s,POLLIN,0};
+            for(int j=1;j<=N;j++) f[j].fd=-1;
+            int top=0;
+            for(;;){
+              if(poll(f,top+1,-1)<0){if(errno==EINTR)continue;perror("poll");return 3;}
+              for(int j=1;j<=top;j++){
+                int fd=f[j].fd;
+                if(fd<0||!f[j].revents)continue;
+                if(f[j].revents&(POLLERR|POLLHUP|POLLNVAL))goto drop;
+                if(f[j].events==POLLIN){
+                  int n=recv(fd,hdr[j]+pos[j],1023-pos[j],0);
+                  if(n<0&&(errno==EAGAIN||errno==EINTR))continue;
+                  if(n<=0)goto drop;
+                  pos[j]+=n;hdr[j][pos[j]]=0;
+                  if(!strstr(hdr[j],"\r\n\r\n"))continue;
+                  pos[j]=0;f[j].events=POLLOUT;
+                }
+                int left=total-pos[j];
+                int n=send(fd,reply+pos[j],left>32768?32768:left,MSG_NOSIGNAL);
+                if(n<0&&(errno==EAGAIN||errno==EINTR))continue;
+                if(n<=0)goto drop;
+                pos[j]+=n;
+                if(pos[j]==total){pos[j]=0;f[j].events=POLLIN;}
+                continue;
+                drop: close(fd); f[j].fd=-1;
+              }
+              while(top&&f[top].fd<0)top--;
+              if(f[0].revents&POLLIN){
+                int fd=accept(s,NULL,NULL);
+                if(fd<0)continue;
+                int j=1;while(j<=N&&f[j].fd>=0)j++;
+                if(j>N){close(fd);continue;}
+                nonblock(fd);setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof one);
+                f[j]=(struct pollfd){fd,POLLIN,0};pos[j]=0;
+                if(j>top)top=j;
+              }
+            }
+          }
+          END_FILE
+          cat > measure.py <<'END_FILE'
+          import csv, os, statistics, subprocess as sp, time, traceback, sys, http.client, concurrent.futures as futures, shutil
+          from pathlib import Path
+          import psutil
+          now=time.monotonic
+          out=Path('results')
+          size=int(os.environ['SIZE'])
+          full=os.environ['MODE']=='full'
+          duration=300 if full else (30 if size==10485760 else 5)
+          levels=[10,100,500,1000] if full else [10,1000]
+          names=['docker','cloud','unikraft']
+          failed=[]
+          def write(file,**row):
+              path=out/(file+'.csv')
+              first=not path.exists()
+              with path.open('a',newline='') as stream:
+                  w=csv.DictWriter(stream,fieldnames=row)
+                  if first: w.writeheader()
+                  w.writerow(row)
+          def run(*args,**kw):
+              return sp.check_output(args,text=True,timeout=40,**kw).strip()
+          def start(name,tcp,log):
+              app=['/iperf3','-s','-1'] if tcp else ['/server',str(size)]
+              if name=='docker':
+                  port='5201' if tcp else '8080'
+                  run('docker','run','-d','--rm','--name','practice','--runtime','runc','--cpus','1','--memory','252m','--memory-swap','252m','--ulimit','nofile=8192:8192','-p','127.0.0.1:'+port+':'+port,'practice:local',*app)
+                  return None,'127.0.0.1'
+              if name=='cloud':
+                  cmd=['./ch','--kernel','vmlinux','--initramfs','fs.cpio','--memory','size=252M','--cpus','boot=1','--net','tap=tap249,mac=12:34:56:78:90:ab','--serial','tty','--console','off','--cmdline','console=ttyS0 rdinit=/init net.ifnames=0 panic=1 -- '+' '.join(app)]
+                  cmd[cmd.index('tty')]='file='+str(out/(log+'-serial.txt'))
+                  host='192.168.249.2'
+              else:
+                  cmd=['qemu-system-x86_64','-accel','kvm','-cpu','host','-smp','1','-m','252M','-nodefaults','-display','none','-serial','stdio','-no-reboot','-kernel','uk','-initrd','fs.cpio','-netdev','tap,id=n0,ifname=tap250,script=no,downscript=no','-device','virtio-net-pci,netdev=n0,mac=12:34:56:78:90:ac','-append','netdev.ip=192.168.250.2/30:192.168.250.1 -- '+' '.join(app)]
+                  host='192.168.250.2'
+              return sp.Popen(cmd,stdout=(out/(log+'.log')).open('w'),stderr=sp.STDOUT),host
+          def stop(name,p,log):
+              if name=='docker':
+                  with (out/(log+'.log')).open('w') as f:
+                      sp.run(['docker','logs','practice'],stdout=f,stderr=sp.STDOUT,timeout=10)
+                  sp.run(['docker','rm','-f','practice'],timeout=15)
+              elif p and p.poll() is None:
+                  p.terminate()
+                  try:p.wait(4)
+                  except sp.TimeoutExpired:p.kill();p.wait()
+          def fetch(host,timeout):
+              c=http.client.HTTPConnection(host,8080,timeout=timeout)
+              try:
+                  c.request('GET','/')
+                  r=c.getresponse()
+                  data=r.read()
+                  if r.status!=200 or len(data)!=size or data!=expected: raise ValueError('bad HTTP reply')
+              finally:c.close()
+          def sample(proc):
+              cpu=proc.cpu_times()
+              return now(),cpu.user+cpu.system,proc.memory_info().rss/1048576
+          def load(host,proc,c,rep,name):
+              prefix=f'{name}-{rep}-{c}'
+              url='http://'+host+':8080/'
+              base=['wrk','-t2','-c'+str(c),'--timeout','60s']
+              with (out/(prefix+'-warmup.txt')).open('w') as f:
+                  sp.run(base+['-d3s',url],stdout=f,stderr=sp.STDOUT,timeout=45)
+              perf=None
+              if full and shutil.which('perf'):
+                  perf=sp.Popen(['perf','stat','-e','task-clock,context-switches,cycles,instructions','-p',str(proc.pid),'--','sleep',str(duration)],stderr=(out/(prefix+'-perf.txt')).open('w'))
+              t0,cpu0,rss=sample(proc)
+              samples=[]
+              try:
+                  with (out/(prefix+'.txt')).open('w') as f:
+                      w=sp.Popen(base+['-d'+str(duration)+'s','--latency','-s','report.lua',url],stdout=f,stderr=sp.STDOUT)
+                      try:
+                          prev=t0; last=cpu0
+                          while True:
+                              try:w.wait(timeout=1)
+                              except sp.TimeoutExpired:pass
+                              t,cpu,rss=sample(proc)
+                              samples.append(rss)
+                              write('resources',environment=name,repeat=rep,connections=c,elapsed_s=round(t-t0,3),cpu_percent=round(100*(cpu-last)/max(t-prev,.0001),3),rss_mib=round(rss,3))
+                              prev,last=t,cpu
+                              if w.poll() is not None:break
+                              if t-t0>duration+50:raise TimeoutError(prefix)
+                          if w.returncode:raise RuntimeError('wrk failed '+prefix)
+                      finally:
+                          if w.poll() is None:w.kill();w.wait()
+              finally:
+                  if perf and perf.poll() is None:perf.terminate();perf.wait()
+              lines=(out/(prefix+'.txt')).read_text().splitlines()
+              v=next(line.split(',')[1:] for line in lines if line.startswith('ROW,'))
+              n,us,p50,p95,p99,connect,read,send,timeout,status=map(int,v)
+              if us<=0:raise ValueError(prefix)
+              rps=(n-status)*1e6/us
+              errors=connect+read+send+timeout+status
+              write('runs',environment=name,bytes=size,connections=c,repeat=rep,requests=n,seconds=us/1e6,rps=rps,MB_s=rps*size/1e6,p50_ms=p50/1000,p95_ms=p95/1000,p99_ms=p99/1000,connect=connect,read=read,write_errors=send,timeouts=timeout,status=status,errors=errors,cpu_pct=100*(cpu-cpu0)/(t-t0),rss_mib=statistics.mean(samples),peak_mib=max(samples))
+              print(prefix,round(rps,2),'RPS',errors,'errors',flush=True)
+              if n<=status or us<duration*950000:raise ValueError('no valid responses or short run '+prefix)
+              if errors:print('::warning::'+prefix+' wrk error events '+str(errors))
+          def trace_times():
+              path=max((p for p in Path('trace').rglob('*') if p.is_file()),key=lambda x:x.stat().st_size)
+              starts=[]
+              with path.open(encoding='utf-8-sig') as f:
+                  for line in f:
+                      row=line.strip().replace(',',' ').replace(';',' ').replace('"','').split()
+                      try:starts.append(float(row[-2])-float(row[-1]))
+                      except (ValueError,IndexError):continue
+                      if len(starts)==12000:break
+              if len(starts)!=12000:raise ValueError('trace schema')
+              starts.sort()
+              for i in range(3 if full else 1):
+                  a=starts[4000*i:4000*(i+1)] if full else starts[::300]
+                  yield [(x-a[0])*(duration-.1)/(a[-1]-a[0]) for x in a]
+          def replay(host,name,rep):
+              times=list(trace_times())[rep-1]
+              def call(offset):
+                  t=now()
+                  try:fetch(host,5);ok=1
+                  except Exception:ok=0
+                  return offset,t-origin,1000*(now()-t),ok
+              with futures.ThreadPoolExecutor(max_workers=100) as pool:
+                  origin=now()
+                  jobs=[]
+                  for delta in times:
+                      time.sleep(max(0,origin+delta-now()))
+                      jobs.append(pool.submit(call,delta))
+                  with (out/f'trace-{name}-{rep}.csv').open('w',newline='') as f:
+                      w=csv.writer(f);w.writerow(['planned_s','actual_s','latency_ms','ok'])
+                      w.writerows(j.result() for j in jobs)
+          def trial(name,rep,tcp=False):
+              tag=f'{name}-{rep}'+('-tcp' if tcp else '')
+              p=None
+              print('Starting',tag,flush=True)
+              try:
+                  begin=now()
+                  p,host=start(name,tcp,tag)
+                  if tcp:
+                      time.sleep(4)
+                      with (out/(tag+'.json')).open('w') as f:
+                          sp.run(['iperf3','-c',host,'-R','-t','30' if full else '3','-J'],stdout=f,timeout=55,check=True)
+                      return
+                  while True:
+                      if p and p.poll() is not None:raise RuntimeError('VMM exited')
+                      try:fetch(host,1);break
+                      except (OSError,http.client.HTTPException):
+                          if now()-begin>40:raise
+                          time.sleep(.01)
+                  ready=now()
+                  pid=p.pid if p else int(run('docker','inspect','-f','{{.State.Pid}}','practice'))
+                  proc=psutil.Process(pid)
+                  write('cold',environment=name,repeat=rep,first_http_ms=(ready-begin)*1000,initial_rss_mib=sample(proc)[2])
+                  if name=='docker':
+                      cg=Path('/sys/fs/cgroup')/Path(f'/proc/{pid}/cgroup').read_text().strip().split('::')[-1].lstrip('/')
+                      for attr in ['cpu.max','memory.max','cpu.stat','memory.current']:
+                          if (cg/attr).exists():(out/(tag+'-'+attr)).write_text((cg/attr).read_text())
+                  else:
+                      with (out/(tag+'-kvm.txt')).open('w') as f:
+                          sp.run(['sudo','bash','-c','grep -H . /sys/kernel/debug/kvm/{exits,mmio_exits,io_exits} 2>/dev/null || ls /sys/kernel/debug/kvm/'],stdout=f,stderr=sp.STDOUT)
+                  if size==1024:
+                      try:replay(host,name,rep)
+                      except Exception:failed.append((tag,'trace'));traceback.print_exc()
+                  for c in levels:
+                      try:load(host,proc,c,rep,name)
+                      except Exception:failed.append((tag,c));traceback.print_exc()
+                      if not proc.is_running():raise RuntimeError('process exited')
+                  if name=='docker':
+                      for attr in ['cpu.stat','memory.current','memory.peak']:
+                          if (cg/attr).exists():(out/(tag+'-end-'+attr)).write_text((cg/attr).read_text())
+                  else:
+                      with (out/(tag+'-end-kvm.txt')).open('w') as f:
+                          sp.run(['sudo','bash','-c','grep -H . /sys/kernel/debug/kvm/{exits,mmio_exits,io_exits} 2>/dev/null || ls /sys/kernel/debug/kvm/'],stdout=f,stderr=sp.STDOUT)
+              finally:
+                  t=now()
+                  stop(name,p,tag)
+                  write('stop',tag=tag,stop_ms=(now()-t)*1000)
+          expected=b'{"data":"'+b'x'*(size-11)+b'"}'
+          for r in range(3 if full else 1):
+              for name in names[r:]+names[:r]:
+                  for tcp in ([False,True] if size==1024 else [False]):
+                      try:trial(name,r+1,tcp)
+                      except Exception:
+                          traceback.print_exc()
+                          failed.append((name,r+1,tcp))
+                          print(f'::error::{name} repeat {r+1} tcp={tcp} failed')
+          if failed:sys.exit(str(failed))
+          END_FILE
+          cat > report.lua <<'END_FILE'
+          function done(s, latency, requests)
+            local e=s.errors
+            io.write(string.format("ROW,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+              s.requests,s.duration,latency:percentile(50),latency:percentile(95),
+              latency:percentile(99),e.connect,e.read,e.write,e.timeout,e.status))
+          end
+          END_FILE
+          cat > prepare.sh <<'END_FILE'
+          set -euo pipefail
+          mkdir results
+          uname -a > results/host.txt
+          lscpu >> results/host.txt
+          docker version >> results/host.txt
+          echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $MODE $SIZE" >> results/host.txt
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 seabios busybox-static cpio wrk iperf3 dnsmasq-base python3-psutil
+          dpkg-query -W wrk iperf3 qemu-system-x86 gcc libc6 >> results/host.txt
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" || echo "::warning::perf may be unavailable"
+          curl -fsSL --retry 3 https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static -o ch
+          curl -fsSL --retry 3 https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v7.2.8-20261209/vmlinux-x86_64 -o vmlinux
+          hash=914a16e1332430257264f0ab65b66e8d8c62668fc0bbbb40645a28fd90654b35
+          curl -fsSL --retry 3 "https://unikraft.org/v2/base/blobs/sha256:$hash" -o uk.tar
+          echo "$hash  uk.tar" | sha256sum -c -
+          echo 'ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59  ch' | sha256sum -c -
+          echo 'd85f99f955785774eb3630523011ea625e12f07f90bffa0cdbf2fe14f3bbd090  vmlinux' | sha256sum -c -
+          tar -xOf uk.tar unikraft/bin/kernel > uk
+          chmod +x ch
+          gcc -O2 -Wall -Wextra -fPIE -pie server.c -o server
+          sha256sum ch vmlinux uk server >> results/host.txt
+          mkdir -p root/{proc,sys,dev,tmp,etc}
+          cp server root/
+          cp /bin/busybox root/busybox
+          cp /usr/bin/iperf3 root/iperf3
+          for prog in server /usr/bin/iperf3; do
+            ldd "$prog" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | while read -r lib; do
+              cp -L --parents "$lib" root/
+            done
+          done
+          cat > root/init <<'SH'
+          #!/busybox sh
+          set -ex
+          /busybox mount -t devtmpfs devtmpfs /dev
+          exec </dev/console >/dev/console 2>&1
+          /busybox mount -t proc proc /proc
+          /busybox mount -t sysfs sysfs /sys
+          /busybox ip link set lo up
+          /busybox ip link set eth0 up
+          /busybox ip addr add 192.168.249.2/30 dev eth0
+          exec "$@"
+          SH
+          chmod +x root/init
+          (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) > fs.cpio
+          tar -C root -cf - . | docker import - practice:local
+          for i in 249 250; do
+            sudo ip tuntap add dev "tap$i" mode tap user "$(id -un)"
+            sudo ip addr add "192.168.$i.1/30" dev "tap$i"
+            sudo ip link set "tap$i" up
+          done
+          sudo dnsmasq --conf-file=/dev/null --port=0 --interface=tap250 --bind-interfaces --except-interface=lo --dhcp-range=192.168.250.2,192.168.250.2,255.255.255.252,1h --dhcp-host=12:34:56:78:90:ac,192.168.250.2 --pid-file=/run/practice-dns.pid --leasefile-ro || echo "::warning::DHCP unavailable, using static guest IP"
+          if [ "$SIZE" = 1024 ]; then
+            sudo apt-get install -y unrar || sudo apt-get install -y 7zip
+            curl -fsSL --retry 3 https://raw.githubusercontent.com/Azure/AzurePublicDataset/master/data/AzureFunctionsInvocationTraceForTwoWeeksJan2021.rar -o trace.rar
+            test "$(git hash-object trace.rar)" = 23d914f5c18a7ca6445489ef8f0be6d3e88b895a
+            mkdir trace
+            if command -v unrar; then unrar e -o+ trace.rar trace/; else 7zz e trace.rar -otrace; fi
+            echo 'Azure Functions Invocation Trace 2021, Microsoft (CC BY). Zhang et al., Faster and Cheaper Serverless Computing on Harvested Resources, SOSP 2021. https://github.com/Azure/AzurePublicDataset/blob/master/AzureFunctionsInvocationTrace2021.md' > results/attribution.txt
+          fi
+          END_FILE
+          bash prepare.sh
+      - name: Measure JSON and TCP
+        run: |
+          set -eu
+          if [ "$(ulimit -Sn)" -lt 8192 ]; then
+            sudo prlimit --pid $$ --nofile=8192:8192
+          fi
+          bash "$RUNNER_TEMP/check-kvm.sh"
+          /usr/bin/python3 -u measure.py
+      - name: Preserve raw data
+        if: always()
+        run: |
+          mkdir -p results
+          cp server.c measure.py report.lua prepare.sh results/ || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: raw-${{ matrix.bytes }}
+          path: results/
+          retention-days: 7
+          overwrite: true
+
+  summarize:
+    needs: experiment
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: raw-*
+          path: data
+      - name: Aggregate and verify
+        run: |
+          cat > summary.py <<'END_FILE'
+          from pathlib import Path
+          import csv, statistics as st, os, math, json
+          out=Path('report')
+          out.mkdir(exist_ok=True)
+          full=os.environ['MODE']=='full'
+          levels=[10,100,500,1000] if full else [10,1000]
+          sizes=[1024,102400,1048576,10485760] if full else [1024,10485760]
+          names=['docker','cloud','unikraft']
+          count=3 if full else 1
+          def read(p):
+              if not p.exists():return []
+              with p.open() as f:return list(csv.DictReader(f))
+          def save(file,**row):
+              p=out/(file+'.csv')
+              first=not p.exists()
+              with p.open('a',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=row)
+                  if first:w.writeheader()
+                  w.writerow(row)
+          def stats(rows,keys):
+              result={}
+              for key in keys:
+                  a=[float(row[key]) for row in rows]
+                  m=st.mean(a)
+                  result[key]=round(m,6)
+                  if len(a)==3:
+                      half=4.30265273*st.stdev(a)/math.sqrt(3)
+                      result[key+'_lo95']=round(m-half,6)
+                      result[key+'_hi95']=round(m+half,6)
+              return result
+          bad=[]
+          print('# JSON experiment · '+os.environ['MODE'])
+          print('Means include repeats with errors. Review errors, timeout counts and missing cells before conclusions.\n')
+          print('|Bytes|Environment|Clients|Runs|RPS|MB/s|p95 ms|p99 ms|Errors|')
+          print('|---:|---|---:|---:|---:|---:|---:|---:|---:|')
+          for b in sizes:
+              folder=Path('data')/('raw-'+str(b))
+              rows=read(folder/'runs.csv')
+              cold=read(folder/'cold.csv')
+              points={}
+              for name in names:
+                  start=[r for r in cold if r['environment']==name]
+                  if len(start)==count:save('startup',bytes=b,environment=name,n=count,**stats(start,['first_http_ms','initial_rss_mib']))
+                  else:bad.append([b,name,'startup'])
+                  if b==1024:
+                      for i in range(1,count+1):
+                          a=read(folder/f'trace-{name}-{i}.csv')
+                          ok=[float(r['latency_ms']) for r in a if r['ok']=='1']
+                          if len(a)!=(4000 if full else 40) or not ok:bad.append([name,i,'trace'])
+                          if ok:save('trace',environment=name,repeat=i,attempted=len(a),ok=len(ok),p95_ms=sorted(ok)[math.ceil(.95*len(ok))-1],max_lag_ms=max((float(r['actual_s'])-float(r['planned_s']))*1000 for r in a))
+                          try:
+                              tcp=json.loads((folder/f'{name}-{i}-tcp.json').read_text())
+                              save('tcp',environment=name,repeat=i,mbit_s=tcp['end']['sum_received']['bits_per_second']/1e6)
+                          except (OSError,ValueError,KeyError):bad.append([name,i,'iperf3'])
+                  previous=None; sat=None; complete=True; flagged=False
+                  for c in levels:
+                      g=[r for r in rows if r['environment']==name and int(r['connections'])==c and int(r['bytes'])==b]
+                      seconds=300 if full else (30 if b==10485760 else 5)
+                      if len(g)!=count or {int(r['repeat']) for r in g}!=set(range(1,count+1)) or any(float(r['rps'])<=0 or float(r['seconds'])<(.95*seconds) for r in g):
+                          bad.append([b,name,c]);complete=False;previous=None
+                          print(f'|{b}|{name}|{c}|{len(g)}|invalid|—|—|—|—|')
+                          continue
+                      errors=sum(int(r['errors']) for r in g)
+                      timeouts=sum(int(r['timeouts']) for r in g)
+                      flagged |= errors>0
+                      v=stats(g,['rps','MB_s','p50_ms','p95_ms','p99_ms','cpu_pct','rss_mib','peak_mib'])
+                      save('summary',bytes=b,environment=name,clients=c,n=count,errors=errors,timeouts=timeouts,**v)
+                      points[name,c]=v,errors
+                      print('|{}|{}|{}|{}|{:.2f}|{:.2f}|{:.3f}|{:.3f}|{}|'.format(b,name,c,count,v['rps'],v['MB_s'],v['p95_ms'],v['p99_ms'],errors))
+                      if c==10:base=v['p99_ms']
+                      if complete and previous and not sat and v['p99_ms']>3*base and v['rps']<previous:sat=c
+                      previous=v['rps']
+                  if full:save('saturation',bytes=b,environment=name,first_observed_clients=(sat or 'not observed') if complete else 'incomplete',errors_present=flagged)
+              if full:
+                  for c in levels:
+                      if not all((n,c) in points for n in names):continue
+                      d,h,u=[points[n,c][0] for n in names]
+                      if h['p95_ms']>0 and d['rps']>0:
+                          reduction=100*(1-u['p95_ms']/h['p95_ms'])
+                          loss=100*(1-u['rps']/d['rps'])
+                          save('comparisons',bytes=b,clients=c,p95_reduction_pct=reduction,rps_loss_pct=loss,p95_target_15pct=reduction>=15 if c==1000 else 'NA',rps_target_10pct=loss<=10 if b==1024 else 'NA',errors_present=any(points[n,c][1] for n in names))
+          (out/'missing.json').write_text(json.dumps(bad))
+          def charts():
+              rows=read(out/'summary.csv')
+              colors=['#115e59','#4338ca','#b45309']
+              for b in sizes:
+                  svg=['<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1050" viewBox="0 0 1120 1050"><rect width="100%" height="100%" fill="white"/><g font-family="Arial,sans-serif" fill="#183249" font-size="15">']
+                  def text(x,y,label,style=''):
+                      svg.append(f'<text x="{x}" y="{y}" {style}>{label}</text>')
+                  text(28,40,f'HTTP · {b} bytes · 300 s · mean and 95% CI (n=3)','font-size="24"')
+                  for i,label in enumerate(['Docker / runc','Cloud Hypervisor','Unikraft']):
+                      text(30+i*220,75,label,f'fill="{colors[i]}" font-weight="bold"')
+                  text(694,75,'Red ring = error events. Missing points omitted.')
+                  for k,key in enumerate(['rps','MB_s','p95_ms','p99_ms','cpu_pct','rss_mib']):
+                      x0=100+550*(k%2);y0=134+300*(k//2)
+                      text(x0,y0-13,['Requests/s','JSON MB/s','p95 (ms)','p99 (ms)','Process CPU (%)','Process RSS (MiB)'][k],'font-size="18" font-weight="bold"')
+                      subset=[r for r in rows if int(r['bytes'])==b]
+                      if not subset:continue
+                      hi=max(.0001,max(float(r[key+'_hi95']) for r in subset))
+                      lo=min(0,min(float(r[key+'_lo95']) for r in subset))
+                      def y(v):return round(y0+200*(hi-float(v))/(hi-lo),2)
+                      for step in range(5):
+                          v=lo+step*(hi-lo)/4
+                          svg.append(f'<path d="M{x0} {y(v)}h416" stroke="#cbd5e1"/>')
+                          text(x0-9,y(v)+4,f'{v:.3g}','text-anchor="end"')
+                      for j,c in enumerate(levels):text(x0+28+120*j,y0+224,c,'text-anchor="middle"')
+                      text(x0+208,y0+246,'Concurrent connections','text-anchor="middle"')
+                      for i,name in enumerate(names):
+                          col=colors[i]
+                          prev=None
+                          for j,c in enumerate(levels):
+                              r=next((r for r in subset if r['environment']==name and int(r['clients'])==c),None)
+                              if not r:prev=None;continue
+                              x=x0+28+j*120+(i-1)*8
+                              z=y(r[key]);a=y(r[key+'_lo95']);h=y(r[key+'_hi95'])
+                              if prev:svg.append(f'<path d="M{prev} L{x} {z}" stroke="{col}" stroke-width="2"/>')
+                              prev=f'{x} {z}'
+                              svg.append(f'<path d="M{x} {a}V{h} M{x-3} {a}h6 M{x-3} {h}h6" stroke="{col}"/><circle cx="{x}" cy="{z}" r="4" fill="{col}"/>')
+                              if int(r['errors']):svg.append(f'<circle cx="{x}" cy="{z}" r="6" fill="none" stroke="#dc2626"/>')
+                  (out/f'charts-{b}.svg').write_text(''.join(svg)+'</g></svg>',encoding='utf8')
+          if full:charts()
+          (out/'method.txt').write_text(
+              'Mode '+os.environ['MODE']+' | GitHub Actions run '+os.environ.get('GITHUB_RUN_ID','local')+'\n'
+              'Only full mode uses 3 repeats x 300 seconds. Each response size uses a different runner.\n'
+              'One C executable, 252 MiB, one vCPU or CPU quota. Linux CH kernel 7.2.8. Unikraft ELF loader on QEMU/KVM.\n'
+              'Cold start includes launching a prepared instance and reading the first correct response. No image download.\n'
+              'Closed-loop wrk GET. MB/s counts response bodies. Percentiles are per-run HTTP latencies, not ICMP.\n'
+              'CI = mean +/- t(0.975,2)*sample SD/sqrt(3). Repeats on the same machine may be correlated.\n'
+              'Errors are wrk events. Means include flagged runs. Thresholds use point estimates, not significance tests.\n'
+              'First saturation level: p99 > 3x p99 at 10 and RPS below preceding level. Missing cells are not imputed.\n'
+              'CPU (100% = one core) and RSS cover server PID for Docker and VMM PID for guests. Not whole-system cost.\n'
+              'Azure 2021: first 12000 records sorted by end minus duration, 3 blocks of 4000 rescaled to 300 s.\n'
+              'Separate 1 KiB replay, new connection per request, up to 100 workers. TCP reverse iperf3 is separate.\n'
+              'Trace source and credit in data/raw-1024/attribution.txt. Check missing.json and raw logs.\n')
+          print('\nIncomplete measurements:',bad)
+          if bad:raise SystemExit(1)
+          END_FILE
+          mkdir -p report
+          cp summary.py report/
+          python3 summary.py >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: practice-${{ inputs.mode }}
+          path: |
+            report/
+            data/
+          retention-days: 14
+          overwrite: true
