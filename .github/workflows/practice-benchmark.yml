@@ -1,0 +1,225 @@
+name: Practice HTTP pilot
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: KVM
+        id: kvm
+        run: |
+          set -euo pipefail
+          uname -srmo
+          lscpu | grep -E 'Model name|Hypervisor vendor|Virtualization:|^CPU\(s\):' || true
+          # Keep access scoped to this runner, including after device events.
+          echo "KERNEL==\"kvm\", OWNER=\"$(id -un)\", MODE=\"0600\"" \
+            | sudo tee /etc/udev/rules.d/99-practice-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=15
+          cat > "$RUNNER_TEMP/check-kvm.sh" <<'BASH'
+          set -euo pipefail
+          ls -l /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          getfacl -p /dev/kvm
+          python3 - <<'PY'
+          import os, fcntl
+          kvm = os.open("/dev/kvm", os.O_RDWR)
+          version = fcntl.ioctl(kvm, 0xAE00, 0)
+          print("KVM API", version)
+          if version != 12:
+              raise SystemExit("Unexpected KVM API")
+          vm = fcntl.ioctl(kvm, 0xAE01, 0)
+          print("KVM_CREATE_VM succeeded")
+          os.close(vm)
+          os.close(kvm)
+          PY
+          BASH
+          bash "$RUNNER_TEMP/check-kvm.sh"
+
+      - name: Prepare NGINX and wrk
+        id: setup
+        run: |
+          set -euo pipefail
+          mkdir results
+          uname -srmo > results/host.txt
+          lscpu >> results/host.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils seabios iproute2 busybox-static cpio wrk
+          docker version >> results/host.txt
+          dpkg-query -W wrk qemu-system-x86 >> results/host.txt
+          catalog=https://raw.githubusercontent.com/unikraft/catalog/37519912a0134f38905d8639de00bf73ab853d48/library/nginx/1.25
+          curl -fsSL --retry 3 "$catalog/wwwroot/index.html" -o index.html
+          curl -fsSL --retry 3 "$catalog/conf/nginx.conf" -o nginx.conf
+          test "$(wc -c < index.html)" -eq 612
+          sha256sum index.html nginx.conf >> results/host.txt
+          cp index.html nginx.conf results/
+          cat > report.lua <<'LUA'
+          function done(s, latency, requests)
+            local e = s.errors
+            local errors = e.connect + e.read + e.write + e.timeout + e.status
+            io.write(string.format("ROW,%d,%.6f,%.3f,%.3f,%.3f,%.3f,%d\n",
+              s.requests, s.duration / 1e6, (s.requests-e.status)*1e6/s.duration,
+              latency:percentile(50)/1000, latency:percentile(95)/1000,
+              latency:percentile(99)/1000, errors))
+          end
+          LUA
+          echo 'environment,connections,repeat,requests,seconds,rps,p50_ms,p95_ms,p99_ms,errors' > results/runs.csv
+          cat > measure.sh <<'BASH'
+          set -euo pipefail
+          name=$1
+          url=$2
+          trap 'echo "::error::$name failed at line $LINENO"; tail -c 1200 "results/$name.log" || true' ERR
+          for attempt in {1..60}; do
+            code=$(curl -s --max-time 2 -o "results/$name.html" -w '%{http_code}' "$url" || true)
+            if [[ "$code" == 200 ]]; then break; fi
+            sleep 1
+          done
+          if [[ "$code" != 200 ]] || ! cmp index.html "results/$name.html"; then
+            echo "::error::$name readiness or content mismatch (HTTP $code)"
+            tail -n 15 "results/$name.log" || true
+            exit 1
+          fi
+          for repeat in 1 2 3; do
+            for c in 10 30; do
+              log="results/$name-$c-$repeat.txt"
+              wrk -t2 -c"$c" -d3s "$url" > "$log.warmup"
+              wrk -t2 -c"$c" -d30s --latency -s report.lua "$url" | tee "$log"
+              awk -F, -v prefix="$name,$c,$repeat" '/^ROW,/ && $2>0 {sub(/^ROW/,prefix); print; ok=1} END {exit !ok}' "$log" >> results/runs.csv
+            done
+          done
+          BASH
+          cp measure.sh report.lua results/
+          docker pull nginx:1.25.3-bookworm
+          docker image inspect nginx:1.25.3-bookworm --format '{{.Id}}' >> results/host.txt
+      - name: Docker HTTP
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          docker run --rm -d --name practice-http --runtime runc --cpus 1 --memory 256m \
+            -p 127.0.0.1:18080:80 -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$PWD/index.html:/wwwroot/index.html:ro" --entrypoint /usr/sbin/nginx nginx:1.25.3-bookworm
+          trap 'docker logs practice-http > results/docker.log 2>&1 || true; docker stop -t 1 practice-http >/dev/null || true' EXIT
+          bash measure.sh docker http://127.0.0.1:18080/
+      - name: Cloud Hypervisor Linux HTTP
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 2 --max-time 30 -o ch \
+            https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static
+          echo 'ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59  ch' | sha256sum -c -
+          chmod +x ch
+          ./ch --version
+          curl -fLsS --retry 2 --max-time 100 -o vmlinux \
+            https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v7.2.8-20261209/vmlinux-x86_64
+          echo 'd85f99f955785774eb3630523011ea625e12f07f90bffa0cdbf2fe14f3bbd090  vmlinux' | sha256sum -c -
+          mkdir -p rootfs/etc rootfs/usr/sbin
+          cid=$(docker create nginx:1.25.3-bookworm)
+          docker run --rm --entrypoint /usr/bin/ldd nginx:1.25.3-bookworm /usr/sbin/nginx > results/ldd.txt
+          awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' results/ldd.txt > libs.txt
+          test -s libs.txt
+          while read -r lib; do
+            mkdir -p "rootfs$(dirname "$lib")"
+            docker cp -L "$cid:$lib" "rootfs$lib"
+          done < libs.txt
+          docker cp "$cid:/usr/sbin/nginx" rootfs/usr/sbin/
+          docker cp "$cid:/etc/nginx" rootfs/etc/
+          docker cp "$cid:/etc/passwd" rootfs/etc/
+          docker cp "$cid:/etc/group" rootfs/etc/
+          docker rm "$cid"
+          mkdir -p rootfs/{dev,proc,sys,wwwroot,run,tmp,var/cache/nginx,var/log/nginx}
+          ln -sfn /dev/stderr rootfs/var/log/nginx/error.log
+          ln -sfn /dev/stdout rootfs/var/log/nginx/access.log
+          cp index.html rootfs/wwwroot/
+          cp nginx.conf rootfs/etc/nginx/
+          ln -sfn /run rootfs/var/run
+          cp /bin/busybox rootfs/busybox
+          cat > rootfs/init <<'SH'
+          #!/busybox sh
+          set -ex
+          /busybox mount -t devtmpfs devtmpfs /dev
+          exec </dev/console >/dev/console 2>&1
+          /busybox mount -t proc proc /proc
+          /busybox ln -sf /proc/self/fd/2 /dev/stderr
+          /busybox ln -sf /proc/self/fd/1 /dev/stdout
+          /busybox mount -t sysfs sysfs /sys
+          /busybox ip link set lo up
+          /busybox ip link set eth0 up
+          /busybox ip addr add 192.168.249.2/30 dev eth0
+          exec /usr/sbin/nginx
+          SH
+          chmod +x rootfs/init
+          (cd rootfs && find . -print0 | cpio --null -o -H newc --owner=0:0) > rootfs.cpio
+          sudo ip tuntap add dev tapbench mode tap user "$(id -un)"
+          sudo ip addr add 192.168.249.1/30 dev tapbench
+          sudo ip link set tapbench up
+          bash "$RUNNER_TEMP/check-kvm.sh"
+          ./ch --kernel "$PWD/vmlinux" --initramfs "$PWD/rootfs.cpio" \
+            --cmdline 'console=ttyS0 rdinit=/init net.ifnames=0 panic=1' \
+            --memory size=256M --cpus boot=1 --net 'tap=tapbench,mac=12:34:56:78:90:ab' \
+            --serial "file=$PWD/results/cloud.log" --console off >results/vmm.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; sudo ip link del tapbench; tail -n 10 results/vmm.log' EXIT
+          bash measure.sh cloud http://192.168.249.2/
+      - name: Unikraft HTTP
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 2 --max-time 40 -o kraft.tar.gz \
+            https://github.com/unikraft/kraftkit/releases/download/v0.13.1/kraft_0.13.1_linux_amd64.tar.gz
+          echo 'd8c744edbc93c9f1ebe72c939d119e4f557527f60bfa17c9c122aa9257c63b60  kraft.tar.gz' | sha256sum -c -
+          mkdir tools
+          tar -xzf kraft.tar.gz -C tools
+          kraft=$(find tools -type f -name kraft -print -quit)
+          test -n "$kraft"
+          "$kraft" version
+          bash "$RUNNER_TEMP/check-kvm.sh"
+          "$kraft" run --plat qemu --arch x86_64 --rm -M 256Mi -p 18082:80 \
+            unikraft.org/nginx:1.25 >results/unikraft.log 2>&1 &
+          pid=$!
+          trap 'kill -INT "$pid" 2>/dev/null || true; tail -n 12 results/unikraft.log' EXIT
+          bash measure.sh unikraft http://127.0.0.1:18082/
+      - name: Summarize measurements
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 7
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import csv, statistics, itertools
+          from pathlib import Path
+          rows = list(csv.DictReader(open('results/runs.csv')))
+          print('## NGINX pilot · 612 bytes · 30 s per run')
+          print('|Environment|Connections|Clean runs|Mean RPS|Mean p95 ms|Mean p99 ms|Errors|')
+          print('|---|---:|---:|---:|---:|---:|---:|')
+          valid = True
+          with open('results/summary.csv','w',newline='') as out:
+              writer = csv.writer(out)
+              writer.writerow(['environment','connections','clean_runs','mean_rps','mean_p95_ms','mean_p99_ms','errors'])
+              for name, c in itertools.product(['docker','cloud','unikraft'], ['10','30']):
+                  group = [r for r in rows if r['environment']==name and r['connections']==c]
+                  clean = [r for r in group if int(r['errors'])==0]
+                  complete = len(clean)==3 and {r['repeat'] for r in clean}=={'1','2','3'}
+                  valid &= complete
+                  means = [round(statistics.mean(float(r[k]) for r in clean),3) if complete else 'N/A'
+                           for k in ('rps','p95_ms','p99_ms')]
+                  line = [name,c,len(clean),*means,sum(int(r['errors']) for r in group)]
+                  writer.writerow(line)
+                  print('|'+'|'.join(map(str,line))+'|')
+          print('HTTP latency includes the network path. Docker port mapping, TAP and QEMU user networking differ.')
+          if not valid:
+              raise SystemExit('Incomplete series or errors. Inspect raw logs.')
+          PY
+      - name: Save logs and tables
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: practice-results
+          path: results/
+          retention-days: 5
+          if-no-files-found: warn
