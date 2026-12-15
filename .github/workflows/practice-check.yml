@@ -142,8 +142,8 @@ jobs:
             echo "::error::Unikraft: $(tail -n 6 unikraft.log | tr '\n\r' ' ' | cut -c1-1200)"
             exit 1
           fi
-          grep -Ei 'hello[ ,]+world' unikraft.log || {
-            echo "::error::Unikraft exited without Hello World"
+          grep -Fi 'Hello from Unikraft!' unikraft.log || {
+            echo "::error::Unikraft greeting missing: $(tail -n 8 unikraft.log | tr '\n\r' ' ' | cut -c1-1200)"
             exit 1
           }
 
